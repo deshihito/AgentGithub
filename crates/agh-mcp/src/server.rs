@@ -872,15 +872,64 @@ impl McpServer {
                         "PR #{number} has unresolved changes requested"
                     )));
                 }
-                if let (Some(base), Some(head)) = (&pr.base_oid, &pr.head_oid)
-                    && base != head
-                    && self
+                let base_ref = self
+                    .repo
+                    .rev_parse_opt(&pr.base_branch)
+                    .map(|_| pr.base_branch.as_str())
+                    .or(pr.base_oid.as_deref());
+                let head_ref = self
+                    .repo
+                    .rev_parse_opt(&pr.head_branch)
+                    .map(|_| pr.head_branch.as_str())
+                    .or(pr.head_oid.as_deref());
+
+                if let (Some(base), Some(head)) = (base_ref, head_ref) {
+                    // Phase 3-3: Headless merge-tree conflict replay (fail-closed).
+                    let replay = agh_verify::replay::replay_pair(&self.repo, base, head)?;
+                    if !replay.clean {
+                        let files = if replay.conflicted_files.is_empty() {
+                            "unknown files".to_string()
+                        } else {
+                            replay.conflicted_files.join(", ")
+                        };
+                        return Err(AghError::VerificationFailed(format!(
+                            "PR #{number} has merge conflicts between {base} and {head} in: {files}"
+                        )));
+                    }
+
+                    // Phase 4: Clean-room hidden verification gate (fail-closed when suite registered).
+                    if self
                         .repo
-                        .run(&["merge-tree", "--write-tree", base, head])
-                        .is_err()
+                        .rev_parse_opt(agh_verify::harness::VERIFY_SUITE_REF)
+                        .is_some()
+                    {
+                        let gate = agh_verify::harness::run_cleanroom_gate(&self.repo, base, head)?;
+                        if !gate.passed {
+                            let failed_commands: Vec<&str> = gate
+                                .command_results
+                                .iter()
+                                .filter(|r| !r.passed)
+                                .map(|r| r.name.as_str())
+                                .collect();
+                            let failed_list = if failed_commands.is_empty() {
+                                "none".to_string()
+                            } else {
+                                failed_commands.join(", ")
+                            };
+                            return Err(AghError::VerificationFailed(format!(
+                                "PR #{number} failed clean-room verification gate (failed_commands: [{failed_list}]): {}",
+                                gate.redacted_summary
+                            )));
+                        }
+                    }
+                } else if self
+                    .repo
+                    .rev_parse_opt(agh_verify::harness::VERIFY_SUITE_REF)
+                    .is_some()
                 {
                     return Err(AghError::VerificationFailed(format!(
-                        "PR #{number} has merge conflicts between {base} and {head}"
+                        "PR #{number} cannot run clean-room verification gate: base '{}' or head '{}' ref does not exist",
+                        pr.base_branch, pr.head_branch
                     )));
                 }
                 pr.state = PrState::Merged;

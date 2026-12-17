@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 agh-core.workspace = true
+agh-verify = { path = "../agh-verify" }
 serde.workspace = true
 serde_json.workspace = true
 
