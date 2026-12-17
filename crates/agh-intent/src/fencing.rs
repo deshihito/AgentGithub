@@ -518,8 +518,29 @@ fn normalize_diff_path(raw: &str) -> String {
 }
 
 fn normalize_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    trimmed.strip_prefix("./").unwrap_or(trimmed).to_string()
+    let replaced = raw.trim().replace('\\', "/");
+    let is_abs = replaced.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in replaced.split('/') {
+        match comp {
+            "" | "." => continue,
+            ".." => {
+                if let Some(&last) = parts.last()
+                    && last != ".."
+                {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
 }
 
 fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32)> {

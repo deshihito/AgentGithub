@@ -12,8 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Default circuit-breaker limit before escalating to a human.
 pub const DEFAULT_MAX_ROUNDS: u32 = 3;
@@ -21,6 +23,20 @@ pub const DEFAULT_MAX_ROUNDS: u32 = 3;
 const HOOKS_CONFIG_FILE: &str = "hooks.toml";
 const HOOK_ROUNDS_FILE: &str = "hook_rounds.json";
 const HOOK_ROUNDS_LOCK_FILE: &str = "hook_rounds.lock";
+
+const BLOCKED_HOOK_ENV_KEYS: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "BASH_ENV",
+    "ENV",
+];
+
+fn is_blocked_hook_env_key(key: &str) -> bool {
+    BLOCKED_HOOK_ENV_KEYS
+        .iter()
+        .any(|blocked| key.eq_ignore_ascii_case(blocked))
+}
 
 fn default_max_rounds() -> u32 {
     DEFAULT_MAX_ROUNDS
@@ -88,6 +104,9 @@ pub struct HookSpec {
     /// Optional static environment variables injected into the hook process.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Optional timeout in seconds for synchronous hook execution.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Deserializable configuration loaded from `.git/agh/hooks.toml`.
@@ -379,45 +398,123 @@ impl HookEngine {
         caller_env: &[(String, String)],
     ) -> Result<HookRunResult> {
         let mut cmd = build_command(spec, &self.repo_root);
+
+        for (k, v) in &spec.env {
+            if !is_blocked_hook_env_key(k) {
+                cmd.env(k, v);
+            }
+        }
+        for (k, v) in caller_env {
+            cmd.env(k, v);
+        }
+
+        // Apply trusted AGH_* env vars last so hook configs and callers cannot spoof them.
         cmd.env("AGH_HOOK_EVENT", event.as_str())
             .env("AGH_ENTITY_ID", entity_id)
             .env("AGH_HOOK_ROUND", round.to_string())
             .env("AGH_HOOK_MAX_ROUNDS", max_rounds.to_string())
             .env("AGH_REPO_ROOT", &self.repo_root);
 
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
-        for (k, v) in caller_env {
-            cmd.env(k, v);
-        }
-
         match spec.mode {
             HookMode::Sync => {
-                let output = cmd.output()?;
-                Ok(HookRunResult::Sync(SyncExecutionResult {
-                    hook_name: spec.name.clone(),
-                    command: spec.command.clone(),
-                    exit_code: output.status.code(),
-                    success: output.status.success(),
-                    stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-                    stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-                }))
+                if let Some(timeout_secs) = spec.timeout_secs {
+                    execute_sync_with_timeout(cmd, spec, timeout_secs)
+                } else {
+                    let output = cmd.output()?;
+                    Ok(HookRunResult::Sync(SyncExecutionResult {
+                        hook_name: spec.name.clone(),
+                        command: spec.command.clone(),
+                        exit_code: output.status.code(),
+                        success: output.status.success(),
+                        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+                        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+                    }))
+                }
             }
             HookMode::Async => {
-                let child = cmd
+                let mut child = cmd
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()?;
+                let pid = child.id();
+                // Reap the background child process so zombie entries do not accumulate.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
                 Ok(HookRunResult::Async(AsyncSpawnResult {
                     hook_name: spec.name.clone(),
                     command: spec.command.clone(),
-                    pid: child.id(),
+                    pid,
                 }))
             }
         }
     }
+}
+
+fn execute_sync_with_timeout(
+    mut cmd: Command,
+    spec: &HookSpec,
+    timeout_secs: u64,
+) -> Result<HookRunResult> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(exit_status) = child.try_wait()? {
+            break exit_status;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let mut stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+    if timed_out {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!("hook timed out after {timeout_secs}s"));
+    }
+
+    Ok(HookRunResult::Sync(SyncExecutionResult {
+        hook_name: spec.name.clone(),
+        command: spec.command.clone(),
+        exit_code: if timed_out { None } else { status.code() },
+        success: !timed_out && status.success(),
+        stdout: String::from_utf8_lossy(&stdout_bytes).to_string(),
+        stderr,
+    }))
 }
 
 fn build_command(spec: &HookSpec, repo_root: &Path) -> Command {
