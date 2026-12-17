@@ -69,6 +69,8 @@ impl MergeReplayEngine {
     /// Perform a headless 3-way merge replay between `head_a` and `head_b` without
     /// mutating the working tree or index.
     pub fn replay_pair(repo: &GitRepo, head_a: &str, head_b: &str) -> Result<PairReplayReport> {
+        validate_git_rev(head_a, "head_a")?;
+        validate_git_rev(head_b, "head_b")?;
         let start = Instant::now();
 
         let output = Command::new("git")
@@ -124,6 +126,10 @@ impl MergeReplayEngine {
         target_base: &str,
         active_prs: &[(u64, String)],
     ) -> Result<BatchReplayReport> {
+        validate_git_rev(target_base, "base_ref")?;
+        for (_, head_ref) in active_prs {
+            validate_git_rev(head_ref, "head_ref")?;
+        }
         let start = Instant::now();
         let mut base_checks = Vec::with_capacity(active_prs.len());
         let pair_count = active_prs
@@ -236,7 +242,17 @@ fn parse_merge_tree_output(
 }
 
 /// Return sorted unique file paths directly authored by `rev` (relative to its first parent).
+fn validate_git_rev(rev: &str, label: &str) -> Result<()> {
+    if rev.trim().is_empty() || rev.starts_with('-') || rev.chars().any(char::is_control) {
+        return Err(AghError::InvalidArgument(format!(
+            "invalid git {label}: {rev:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn authored_files_for_commit(repo: &GitRepo, rev: &str) -> Result<Vec<String>> {
+    validate_git_rev(rev, "rev")?;
     let out = repo.run(&[
         "diff-tree",
         "--root",
