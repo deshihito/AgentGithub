@@ -1,5 +1,6 @@
 //! Phase-scoped token-efficient MCP stdio server (`<= 1,500` tokens) — Phase 2-1 (#10).
 
+use agh_core::hooks::{HookEngine, HookEvent, HookOutcome, HookRunResult};
 use agh_core::types::{
     AccessMode, AdmissionDecision, ChangeIntent, Comment, Issue, IssueState, PrReview, PrState,
     PullRequest, ResourceRef, ReviewDecision, ScopeOperation, now_unix_secs,
@@ -524,6 +525,14 @@ impl McpServer {
                     updated_at: now,
                 };
                 self.save_issue(&issue, None, "issue: create")?;
+                self.dispatch_hooks(
+                    HookEvent::OnIssueCreated,
+                    &format!("issue-{}", issue.number),
+                    [
+                        ("AGH_ISSUE_NUMBER", issue.number.to_string()),
+                        ("AGH_ISSUE_TITLE", issue.title.clone()),
+                    ],
+                )?;
                 Ok(serde_json::to_value(issue)?)
             }
             "update" => {
@@ -737,6 +746,15 @@ impl McpServer {
             }
             pr.updated_at = now;
             self.save_pr(&pr, Some(&old_oid), "pr: update")?;
+            self.dispatch_hooks(
+                HookEvent::OnPrUpdated,
+                &format!("pr-{}", pr.number),
+                [
+                    ("AGH_PR_NUMBER", pr.number.to_string()),
+                    ("AGH_PR_BRANCH", pr.head_branch.clone()),
+                    ("AGH_BASE_BRANCH", pr.base_branch.clone()),
+                ],
+            )?;
             return Ok(serde_json::to_value(pr)?);
         }
 
@@ -765,6 +783,15 @@ impl McpServer {
             updated_at: now,
         };
         self.save_pr(&pr, None, "pr: create")?;
+        self.dispatch_hooks(
+            HookEvent::OnPrOpened,
+            &format!("pr-{}", pr.number),
+            [
+                ("AGH_PR_NUMBER", pr.number.to_string()),
+                ("AGH_PR_BRANCH", pr.head_branch.clone()),
+                ("AGH_BASE_BRANCH", pr.base_branch.clone()),
+            ],
+        )?;
         Ok(serde_json::to_value(pr)?)
     }
 
@@ -843,6 +870,14 @@ impl McpServer {
         });
         pr.updated_at = now;
         self.save_pr(&pr, Some(&old_oid), "pr: review")?;
+        self.dispatch_hooks(
+            HookEvent::OnReviewSubmitted,
+            &format!("pr-{}", pr.number),
+            [
+                ("AGH_PR_NUMBER", pr.number.to_string()),
+                ("AGH_PR_BRANCH", pr.head_branch.clone()),
+            ],
+        )?;
         Ok(serde_json::to_value(pr)?)
     }
 
@@ -940,6 +975,53 @@ impl McpServer {
             other => Err(AghError::InvalidArgument(format!(
                 "unsupported pr_integrate action: {other}"
             ))),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Local hook engine helper
+    // -------------------------------------------------------------------------
+
+    fn dispatch_hooks<K, V, I>(
+        &self,
+        event: HookEvent,
+        entity_id: &str,
+        env_vars: I,
+    ) -> Result<(), AghError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let outcome =
+            HookEngine::load_from_repo(&self.repo)?.dispatch(event, entity_id, env_vars)?;
+        match outcome {
+            HookOutcome::NoHooks => Ok(()),
+            HookOutcome::EscalatedToHuman {
+                entity_id,
+                rounds,
+                max_rounds,
+            } => Err(AghError::VerificationFailed(format!(
+                "hook circuit breaker tripped for '{}' on '{}' (round {} > max_rounds {}): escalated to human",
+                event.as_str(),
+                entity_id,
+                rounds,
+                max_rounds
+            ))),
+            HookOutcome::Executed { results, .. } => {
+                for res in results {
+                    if let HookRunResult::Sync(sync_res) = res
+                        && !sync_res.success
+                    {
+                        return Err(AghError::VerificationFailed(format!(
+                            "sync hook failed (exit {:?}): {}",
+                            sync_res.exit_code,
+                            sync_res.stderr.trim()
+                        )));
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
