@@ -3,6 +3,7 @@
 
 use agh_core::error::{AghError, Result};
 use agh_core::git_exec::GitRepo;
+use agh_core::hooks::{HookEngine, HookEvent, HookOutcome, HookRunResult};
 use agh_core::types::{Comment, Issue, IssueState, now_unix_secs};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Map, Value};
@@ -278,6 +279,15 @@ pub fn create_issue(repo: &GitRepo, args: &IssueCreateArgs) -> Result<Issue> {
     };
 
     write_issue(repo, &issue, "issue.created", None)?;
+    dispatch_auto_hooks(
+        repo,
+        HookEvent::OnIssueCreated,
+        &format!("issue-{}", issue.number),
+        [
+            ("AGH_ISSUE_NUMBER", issue.number.to_string()),
+            ("AGH_ISSUE_TITLE", issue.title.clone()),
+        ],
+    )?;
     Ok(issue)
 }
 
@@ -642,4 +652,46 @@ fn escape_toml_string(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
         .replace('\t', "\\t")
+}
+
+fn dispatch_auto_hooks<K, V, I>(
+    repo: &GitRepo,
+    event: HookEvent,
+    entity_id: &str,
+    env_vars: I,
+) -> Result<()>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let outcome = HookEngine::load_from_repo(repo)?.dispatch(event, entity_id, env_vars)?;
+    match outcome {
+        HookOutcome::NoHooks => Ok(()),
+        HookOutcome::EscalatedToHuman {
+            entity_id,
+            rounds,
+            max_rounds,
+        } => Err(AghError::VerificationFailed(format!(
+            "hook circuit breaker tripped for '{}' on '{}' (round {} > max_rounds {}): escalated to human",
+            event.as_str(),
+            entity_id,
+            rounds,
+            max_rounds
+        ))),
+        HookOutcome::Executed { results, .. } => {
+            for res in results {
+                if let HookRunResult::Sync(sync_res) = res
+                    && !sync_res.success
+                {
+                    return Err(AghError::VerificationFailed(format!(
+                        "sync hook failed (exit {:?}): {}",
+                        sync_res.exit_code,
+                        sync_res.stderr.trim()
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
 }

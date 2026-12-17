@@ -6,6 +6,7 @@
 
 #![allow(dead_code)]
 
+use agh_core::hooks::{HookEngine, HookEvent, HookOutcome, HookRunResult};
 use agh_core::types::{Comment, PrReview, PrState, PullRequest, ReviewDecision, now_unix_secs};
 use agh_core::{AghError, GitRepo, Result};
 use agh_intent::worktree::WorktreeManager;
@@ -144,6 +145,10 @@ pub struct PrMergeArgs {
     /// Delete the local head branch after merging.
     #[arg(long)]
     pub delete_branch: bool,
+
+    /// Skip automatic conflict replay and clean-room verification gates before merging.
+    #[arg(long, default_value_t = false)]
+    pub skip_verify: bool,
 }
 
 #[derive(Debug, Args)]
@@ -233,6 +238,16 @@ fn handle_create(repo: &GitRepo, args: &PrCreateArgs) -> Result<String> {
     };
 
     save_pr(repo, &pr, &format!("pr create #{number}: {}", pr.title))?;
+    dispatch_auto_hooks(
+        repo,
+        HookEvent::OnPrOpened,
+        &format!("pr-{}", pr.number),
+        [
+            ("AGH_PR_NUMBER", pr.number.to_string()),
+            ("AGH_PR_BRANCH", pr.head_branch.clone()),
+            ("AGH_BASE_BRANCH", pr.base_branch.clone()),
+        ],
+    )?;
     Ok(format!(
         "Created PR #{}: {} ({} -> {})",
         pr.number, pr.title, pr.head_branch, pr.base_branch
@@ -381,6 +396,15 @@ fn handle_review(repo: &GitRepo, args: &PrReviewArgs) -> Result<String> {
         &pr,
         &format!("pr review #{} ({:?})", pr.number, decision),
     )?;
+    dispatch_auto_hooks(
+        repo,
+        HookEvent::OnReviewSubmitted,
+        &format!("pr-{}", pr.number),
+        [
+            ("AGH_PR_NUMBER", pr.number.to_string()),
+            ("AGH_PR_BRANCH", pr.head_branch.clone()),
+        ],
+    )?;
     Ok(format!(
         "Submitted {:?} review #{} on PR #{}",
         decision, review_id, pr.number
@@ -403,6 +427,47 @@ fn handle_merge(repo: &GitRepo, args: &PrMergeArgs) -> Result<String> {
     let head_oid = repo.rev_parse_opt(&head_ref).ok_or_else(|| {
         AghError::InvalidArgument(format!("head branch '{}' not found", pr.head_branch))
     })?;
+
+    if !args.skip_verify {
+        let replay = agh_verify::replay::replay_pair(repo, &pr.base_branch, &pr.head_branch)?;
+        if !replay.clean {
+            let files = if replay.conflicted_files.is_empty() {
+                "unknown files".to_string()
+            } else {
+                replay.conflicted_files.join(", ")
+            };
+            return Err(AghError::VerificationFailed(format!(
+                "PR #{} conflicts with '{}': {files}",
+                pr.number, pr.base_branch
+            )));
+        }
+
+        if repo
+            .rev_parse_opt(agh_verify::harness::VERIFY_SUITE_REF)
+            .is_some()
+        {
+            let gate =
+                agh_verify::harness::run_cleanroom_gate(repo, &pr.base_branch, &pr.head_branch)?;
+            if !gate.passed {
+                let failed_commands: Vec<&str> = gate
+                    .command_results
+                    .iter()
+                    .filter(|r| !r.passed)
+                    .map(|r| r.name.as_str())
+                    .collect();
+                let failed_list = if failed_commands.is_empty() {
+                    "none".to_string()
+                } else {
+                    failed_commands.join(", ")
+                };
+                return Err(AghError::VerificationFailed(format!(
+                    "PR #{} failed clean-room verification gate (failed_commands: [{failed_list}]): {}",
+                    pr.number,
+                    gate.redacted_summary.trim()
+                )));
+            }
+        }
+    }
 
     // Ensure the main repository checkout is on `base_branch`.
     let current_branch = repo.run(&["rev-parse", "--abbrev-ref", "HEAD"])?;
@@ -601,4 +666,46 @@ fn validate_branch_name(name: &str, field: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+fn dispatch_auto_hooks<K, V, I>(
+    repo: &GitRepo,
+    event: HookEvent,
+    entity_id: &str,
+    env_vars: I,
+) -> Result<()>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let outcome = HookEngine::load_from_repo(repo)?.dispatch(event, entity_id, env_vars)?;
+    match outcome {
+        HookOutcome::NoHooks => Ok(()),
+        HookOutcome::EscalatedToHuman {
+            entity_id,
+            rounds,
+            max_rounds,
+        } => Err(AghError::VerificationFailed(format!(
+            "hook circuit breaker tripped for '{}' on '{}' (round {} > max_rounds {}): escalated to human",
+            event.as_str(),
+            entity_id,
+            rounds,
+            max_rounds
+        ))),
+        HookOutcome::Executed { results, .. } => {
+            for res in results {
+                if let HookRunResult::Sync(sync_res) = res
+                    && !sync_res.success
+                {
+                    return Err(AghError::VerificationFailed(format!(
+                        "sync hook failed (exit {:?}): {}",
+                        sync_res.exit_code,
+                        sync_res.stderr.trim()
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
 }
