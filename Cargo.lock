@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agh-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "agh-core",
  "agh-intent",
@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "agh-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "redb",
  "serde",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "agh-intent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "agh-core",
  "serde",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "agh-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "agh-core",
  "serde",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "agh-verify"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "agh-core",
  "serde",
