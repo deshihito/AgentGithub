@@ -2,6 +2,7 @@ pub mod cmd_context;
 pub mod cmd_issue;
 pub mod cmd_pr;
 pub mod cmd_promote;
+pub mod cmd_setup;
 pub mod cmd_verify;
 
 use agh_core::context::ContextStore;
@@ -35,6 +36,8 @@ pub enum Commands {
     Status,
     /// Initialize `.git/agh/config.toml` and internal metadata ref without polluting the working tree.
     Init(cmd_issue::InitArgs),
+    /// Generate ready-to-paste MCP client configuration snippets or a `.git/agh/hooks.toml` template.
+    Setup(cmd_setup::SetupArgs),
     /// Manage local Git-native Issues (`gh issue`-compatible).
     Issue(cmd_issue::IssueArgs),
     /// Manage local Pull Requests with worktree isolation (`gh pr`-compatible).
@@ -154,6 +157,10 @@ fn run(cli: Cli) -> Result<Option<String>> {
         Commands::Init(args) => {
             let repo = discover_repo(cli.repo_path.as_ref())?;
             let msg = cmd_issue::run_init_with_args(&repo, &args)?;
+            Ok(Some(msg))
+        }
+        Commands::Setup(args) => {
+            let msg = cmd_setup::run_setup(&args)?;
             Ok(Some(msg))
         }
         Commands::Issue(args) => {

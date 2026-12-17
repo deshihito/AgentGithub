@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.1)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -24,7 +30,7 @@ jobs:
             archive: tar.gz
             bin: agh
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             archive: tar.gz
             bin: agh
           - target: x86_64-pc-windows-msvc
@@ -34,6 +40,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -49,18 +57,22 @@ jobs:
       - name: Package archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           mkdir -p dist
-          tar -czf "dist/agh-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" \
+          tar -czf "dist/agh-${TAG}-${{ matrix.target }}.tar.gz" \
             -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}"
 
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}" `
-            -DestinationPath "dist/agh-$($env:GITHUB_REF_NAME)-${{ matrix.target }}.zip"
+            -DestinationPath "dist/agh-$($env:TAG)-${{ matrix.target }}.zip"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -87,8 +99,10 @@ jobs:
         working-directory: dist
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --title "${TAG}" --generate-notes
           fi
-          gh release upload "${GITHUB_REF_NAME}" agh-* SHA256SUMS.txt --clobber
+          gh release upload "${TAG}" agh-* SHA256SUMS.txt --clobber
