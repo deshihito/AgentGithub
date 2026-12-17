@@ -170,6 +170,8 @@ pub fn execute(repo: &GitRepo, cmd: &PrCommand) -> Result<String> {
 }
 
 fn handle_create(repo: &GitRepo, args: &PrCreateArgs) -> Result<String> {
+    validate_branch_name(&args.base, "base")?;
+
     let head = match &args.head {
         Some(h) if !h.trim().is_empty() => h.trim().to_string(),
         _ => {
@@ -188,6 +190,8 @@ fn handle_create(repo: &GitRepo, args: &PrCreateArgs) -> Result<String> {
             }
         }
     };
+
+    validate_branch_name(&head, "head")?;
 
     if head == args.base {
         return Err(AghError::InvalidArgument(format!(
@@ -301,6 +305,8 @@ fn handle_view(repo: &GitRepo, args: &PrViewArgs) -> Result<String> {
 
 fn handle_diff(repo: &GitRepo, args: &PrDiffArgs) -> Result<String> {
     let pr = load_pr(repo, args.number)?;
+    validate_branch_name(&pr.base_branch, "base")?;
+    validate_branch_name(&pr.head_branch, "head")?;
     let base_ref = repo
         .rev_parse_opt(&format!("refs/heads/{}", pr.base_branch))
         .or_else(|| pr.base_oid.clone())
@@ -315,6 +321,8 @@ fn handle_diff(repo: &GitRepo, args: &PrDiffArgs) -> Result<String> {
             AghError::InvalidArgument(format!("cannot resolve head ref '{}'", pr.head_branch))
         })?;
 
+    validate_branch_name(&base_ref, "base")?;
+    validate_branch_name(&head_ref, "head")?;
     let range = format!("{base_ref}...{head_ref}");
     repo.run(&["diff", &range])
 }
@@ -388,6 +396,9 @@ fn handle_merge(repo: &GitRepo, args: &PrMergeArgs) -> Result<String> {
         )));
     }
 
+    validate_branch_name(&pr.base_branch, "base")?;
+    validate_branch_name(&pr.head_branch, "head")?;
+
     let head_ref = format!("refs/heads/{}", pr.head_branch);
     let head_oid = repo.rev_parse_opt(&head_ref).ok_or_else(|| {
         AghError::InvalidArgument(format!("head branch '{}' not found", pr.head_branch))
@@ -453,6 +464,7 @@ fn handle_close(repo: &GitRepo, args: &PrCloseArgs) -> Result<String> {
         )));
     }
 
+    validate_branch_name(&pr.head_branch, "head")?;
     let wt_manager = WorktreeManager::new(repo.clone());
     wt_manager.cleanup_worktree(&pr.head_branch, args.delete_branch)?;
 
@@ -519,7 +531,9 @@ fn next_pr_number(repo: &GitRepo) -> Result<u64> {
         .filter_map(|(r, _)| r.strip_prefix(PRS_REF_PREFIX)?.parse::<u64>().ok())
         .max()
         .unwrap_or(0);
-    Ok(max_num + 1)
+    max_num
+        .checked_add(1)
+        .ok_or_else(|| AghError::Storage("PR sequence overflow".to_string()))
 }
 
 fn resolve_or_spawn_worktree(
@@ -568,4 +582,23 @@ fn resolve_git_author(repo: &GitRepo) -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "agent".to_string())
+}
+
+fn validate_branch_name(name: &str, field: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        return Err(AghError::InvalidArgument(format!(
+            "{field} branch name must not be empty"
+        )));
+    }
+    if name.starts_with('-') {
+        return Err(AghError::InvalidArgument(format!(
+            "{field} branch name must not start with '-': {name}"
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(AghError::InvalidArgument(format!(
+            "{field} branch name must not contain control characters"
+        )));
+    }
+    Ok(())
 }

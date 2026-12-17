@@ -180,6 +180,7 @@ impl SystemGhBridge {
             cmd.current_dir(dir);
         }
         if let Some(repo) = &self.repo {
+            validate_git_arg(repo, "repo", true)?;
             cmd.args(["-R", repo]);
         }
         cmd.args(args);
@@ -265,24 +266,21 @@ impl GhBridge for SystemGhBridge {
     }
 
     fn create_upstream_pr(&self, request: &CreateUpstreamPrRequest) -> Result<CreatedUpstreamPr> {
+        validate_git_arg(&request.base_branch, "base_branch", false)?;
+        validate_git_arg(&request.head_branch, "head_branch", false)?;
         let mut args = vec![
             "pr".to_string(),
             "create".to_string(),
-            "--base".to_string(),
-            request.base_branch.clone(),
-            "--head".to_string(),
-            request.head_branch.clone(),
-            "--title".to_string(),
-            request.title.clone(),
-            "--body".to_string(),
-            request.body.clone(),
+            format!("--base={}", request.base_branch),
+            format!("--head={}", request.head_branch),
+            format!("--title={}", request.title),
+            format!("--body={}", request.body),
         ];
         if request.draft {
             args.push("--draft".to_string());
         }
         for label in &request.labels {
-            args.push("--label".to_string());
-            args.push(label.clone());
+            args.push(format!("--label={label}"));
         }
 
         let stdout = self.run_gh(&args)?;
@@ -502,7 +500,7 @@ pub fn sync_upstream_issues(
     let upstream_raw = bridge.list_upstream_issues(state_filter)?;
     let existing = list_local_issues(repo)?;
 
-    let mut next_local_num = existing.iter().map(|i| i.number).max().unwrap_or(0) + 1;
+    let mut max_local_num = existing.iter().map(|i| i.number).max().unwrap_or(0);
     let mut by_upstream: BTreeMap<u64, Issue> = BTreeMap::new();
     for issue in existing {
         if let Some(up_num) = issue.upstream_number {
@@ -559,8 +557,10 @@ pub fn sync_upstream_issues(
             report.updated.push(updated_issue.number);
             by_upstream.insert(upstream.number, updated_issue);
         } else {
-            let local_number = next_local_num;
-            next_local_num += 1;
+            let local_number = max_local_num
+                .checked_add(1)
+                .ok_or_else(|| AghError::Storage("issue sequence overflow".to_string()))?;
+            max_local_num = local_number;
 
             let new_issue = Issue {
                 number: local_number,
@@ -614,11 +614,10 @@ pub fn promote_local_pr(
         .clone()
         .unwrap_or_else(|| format!("promote/pr-{}", pr.number));
 
-    if promotion_branch.trim().is_empty() {
-        return Err(AghError::InvalidArgument(
-            "promotion branch name must not be empty".to_string(),
-        ));
-    }
+    validate_git_arg(&options.remote, "remote", true)?;
+    validate_git_arg(&base_branch, "base_branch", false)?;
+    validate_git_arg(&promotion_branch, "promotion_branch", false)?;
+    validate_git_arg(&pr.head_branch, "head_branch", false)?;
     if promotion_branch == base_branch {
         return Err(AghError::InvalidArgument(format!(
             "promotion branch '{promotion_branch}' must differ from base branch '{base_branch}'"
@@ -907,4 +906,28 @@ pub fn format_promotion_plan_preview(plan: &PromotionPlan) -> String {
     out.push_str(&plan.body);
     out.push('\n');
     out
+}
+
+fn validate_git_arg(value: &str, field: &str, reject_whitespace: bool) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(AghError::InvalidArgument(format!(
+            "{field} must not be empty"
+        )));
+    }
+    if value.starts_with('-') {
+        return Err(AghError::InvalidArgument(format!(
+            "{field} must not start with '-': {value}"
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(AghError::InvalidArgument(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    if reject_whitespace && value.chars().any(char::is_whitespace) {
+        return Err(AghError::InvalidArgument(format!(
+            "{field} must not contain whitespace"
+        )));
+    }
+    Ok(())
 }
