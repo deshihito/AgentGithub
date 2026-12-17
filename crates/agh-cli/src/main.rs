@@ -1,6 +1,8 @@
+pub mod cmd_context;
 pub mod cmd_issue;
 pub mod cmd_pr;
 pub mod cmd_promote;
+pub mod cmd_verify;
 
 use agh_core::context::ContextStore;
 use agh_core::index::DerivedIndex;
@@ -47,6 +49,16 @@ pub enum Commands {
     Doctor(DoctorArgs),
     /// Atomically rewind both Git branch HEAD and 3-tier reasoning context to a checkpoint.
     Rewind(RewindArgs),
+    /// Run headless merge replay, clean-room verification gates, and contract collision checks.
+    Verify(cmd_verify::VerifyArgs),
+    /// Plan parallel/sequential PR execution waves from historical lineage conflict risk.
+    PlanQueue(cmd_verify::PlanQueueArgs),
+    /// Export 3-way conflict and verification lineage records (`refs/agh/lineage/*`).
+    Lineage(cmd_verify::LineageArgs),
+    /// Manage 3-tier GCC reasoning context checkpoints (`refs/agh/context/*`).
+    Context(cmd_context::ContextArgs),
+    /// Dispatch local lifecycle hooks configured in `.git/agh/hooks.toml`.
+    Hooks(cmd_context::HooksArgs),
 }
 
 #[derive(Debug, Args)]
@@ -254,6 +266,31 @@ fn run(cli: Cli) -> Result<Option<String>> {
                 outcome.restored_head_oid,
                 outcome.context_commit_oid
             )))
+        }
+        Commands::Verify(args) => {
+            let repo = discover_repo(cli.repo_path.as_ref())?;
+            let msg = cmd_verify::run_verify(&repo, &args)?;
+            Ok(Some(msg))
+        }
+        Commands::PlanQueue(args) => {
+            let repo = discover_repo(cli.repo_path.as_ref())?;
+            let msg = cmd_verify::run_plan_queue(&repo, &args)?;
+            Ok(Some(msg))
+        }
+        Commands::Lineage(args) => {
+            let repo = discover_repo(cli.repo_path.as_ref())?;
+            let msg = cmd_verify::run_lineage(&repo, &args)?;
+            Ok(Some(msg))
+        }
+        Commands::Context(args) => {
+            let repo = discover_repo(cli.repo_path.as_ref())?;
+            let msg = cmd_context::run_context(&repo, &args)?;
+            Ok(Some(msg))
+        }
+        Commands::Hooks(args) => {
+            let repo = discover_repo(cli.repo_path.as_ref())?;
+            let msg = cmd_context::run_hooks(&repo, &args)?;
+            Ok(Some(msg))
         }
     }
 }

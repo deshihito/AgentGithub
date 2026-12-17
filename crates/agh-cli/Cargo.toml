@@ -12,6 +12,7 @@ path = "src/main.rs"
 agh-core.workspace = true
 agh-intent.workspace = true
 agh-mcp.workspace = true
+agh-verify = { path = "../agh-verify" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
