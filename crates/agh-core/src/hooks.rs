@@ -7,11 +7,11 @@
 
 use crate::error::Result;
 use crate::git_exec::GitRepo;
-use fd_lock::RwLock;
+use crate::lock::FileLock;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -262,14 +262,7 @@ impl HookEngine {
     /// Reset the persisted round counter for `(event, entity_id)` (e.g. after human intervention).
     pub fn reset_rounds(&self, event: HookEvent, entity_id: &str) -> Result<()> {
         fs::create_dir_all(&self.agh_dir)?;
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(self.agh_dir.join(HOOK_ROUNDS_LOCK_FILE))?;
-        let mut lock = RwLock::new(lock_file);
-        let _guard = lock.write()?;
+        let _guard = FileLock::lock_exclusive(self.agh_dir.join(HOOK_ROUNDS_LOCK_FILE))?;
 
         let mut state = self.read_rounds_unlocked()?;
         state.rounds.remove(&Self::round_key(event, entity_id));
@@ -341,14 +334,7 @@ impl HookEngine {
 
     fn try_advance_round(&self, key: &str, max_rounds: u32) -> Result<u32> {
         fs::create_dir_all(&self.agh_dir)?;
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(self.agh_dir.join(HOOK_ROUNDS_LOCK_FILE))?;
-        let mut lock = RwLock::new(lock_file);
-        let _guard = lock.write()?;
+        let _guard = FileLock::lock_exclusive(self.agh_dir.join(HOOK_ROUNDS_LOCK_FILE))?;
 
         let mut state = self.read_rounds_unlocked()?;
         let current = state.rounds.get(key).copied().unwrap_or(0);

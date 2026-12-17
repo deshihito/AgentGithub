@@ -2,11 +2,11 @@
 
 use agh_core::error::{AghError, Result};
 use agh_core::git_exec::GitRepo;
+use agh_core::lock::{FileLock, SharedFileLock};
 use agh_core::types::{AccessMode, ChangeIntent, LineRange, ResourceRef, ScopeOperation};
-use fd_lock::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,7 @@ struct FencingState {
     tokens: BTreeMap<String, u64>,
 }
 
-/// File-backed monotonic fencing token authority guarded by `fd_lock::RwLock`.
+/// File-backed monotonic fencing token authority guarded by [`FileLock`].
 ///
 /// Tracks strictly increasing fencing tokens per intent or resource in
 /// `.git/agh/fencing.json` so stale workers holding expired or superseded
@@ -62,14 +62,7 @@ impl FencingAuthority {
             fs::create_dir_all(parent)?;
         }
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.state_path)?;
-        let mut lock = RwLock::new(file);
-        let mut guard = lock.write()?;
+        let mut guard = FileLock::lock_exclusive(&self.state_path)?;
 
         let mut state = read_state_from_file(&mut guard)?;
         let prev_for_key = state.tokens.get(key).copied().unwrap_or(0);
@@ -92,9 +85,7 @@ impl FencingAuthority {
             return Ok(None);
         }
 
-        let file = OpenOptions::new().read(true).open(&self.state_path)?;
-        let lock = RwLock::new(file);
-        let guard = lock.read()?;
+        let guard = SharedFileLock::lock_shared(&self.state_path)?;
 
         let state = read_state_from_shared(&guard)?;
         Ok(state.tokens.get(key.trim()).copied())
@@ -122,9 +113,7 @@ impl FencingAuthority {
         let mut expected = intent.fencing_token.max(1);
 
         if self.state_path.exists() {
-            let file = OpenOptions::new().read(true).open(&self.state_path)?;
-            let lock = RwLock::new(file);
-            let guard = lock.read()?;
+            let guard = SharedFileLock::lock_shared(&self.state_path)?;
             let state = read_state_from_shared(&guard)?;
 
             if let Some(&intent_token) = state.tokens.get(intent.id.as_str()) {
@@ -155,9 +144,7 @@ impl FencingAuthority {
             return Ok(BTreeMap::new());
         }
 
-        let file = OpenOptions::new().read(true).open(&self.state_path)?;
-        let lock = RwLock::new(file);
-        let guard = lock.read()?;
+        let guard = SharedFileLock::lock_shared(&self.state_path)?;
         let state = read_state_from_shared(&guard)?;
         Ok(state.tokens)
     }
