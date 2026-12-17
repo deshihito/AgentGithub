@@ -6,11 +6,8 @@ license.workspace = true
 
 [dependencies]
 agh-core.workspace = true
-agh-intent.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-toml.workspace = true
-thiserror.workspace = true
 tempfile.workspace = true
 
 [lints]

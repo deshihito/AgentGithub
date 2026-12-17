@@ -7,12 +7,12 @@
 
 use crate::error::{AghError, Result};
 use crate::git_exec::GitRepo;
+use crate::lock::FileLock;
 use crate::types::{
     Comment, Issue, IssueState, PrReview, PrState, PullRequest, ReviewDecision, now_unix_secs,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -31,7 +31,7 @@ pub const EVENT_BLOB_NAME: &str = "event.json";
 /// Blob filename stored in each counter commit tree.
 pub const COUNTERS_BLOB_NAME: &str = "counters.json";
 
-/// Lock file name inside `.git/agh/` used with `fd_lock::RwLock`.
+/// Lock file name inside `.git/agh/` used with [`FileLock`].
 pub const LOCK_FILE_NAME: &str = "ledger.lock";
 
 /// Monotonic counters persisted at `refs/agh/meta/counters`.
@@ -735,7 +735,7 @@ impl Ledger {
     // -------------------------------------------------------------------------
 
     /// Execute `f` while holding both an in-process per-repo mutex and an OS-level
-    /// exclusive `fd_lock::RwLock` on `.git/agh/ledger.lock`.
+    /// exclusive [`FileLock`] on `.git/agh/ledger.lock`.
     fn with_write_lock<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce() -> Result<T>,
@@ -752,14 +752,7 @@ impl Ledger {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        let mut rw_lock = fd_lock::RwLock::new(file);
-        let _fd_guard = rw_lock.write()?;
+        let _fd_guard = FileLock::lock_exclusive(&lock_path)?;
 
         f()
     }

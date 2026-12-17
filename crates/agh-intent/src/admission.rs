@@ -2,18 +2,18 @@
 //!
 //! Separates probabilistic LLM planning from deterministic write authority by validating
 //! `ChangeIntent` declarations against active intents stored in `refs/agh/intents/<id>`
-//! under an atomic `fd_lock::RwLock` transaction on `.git/agh/intents.lock`.
+//! under an atomic `FileLock` transaction on `.git/agh/intents.lock`.
 
 use agh_core::error::{AghError, Result};
 use agh_core::git_exec::GitRepo;
+use agh_core::lock::{FileLock, SharedFileLock};
 use agh_core::types::{
     AccessMode, AdmissionDecision, ChangeIntent, LineRange, ResourceRef, ScopeOperation,
     now_unix_secs,
 };
-use fd_lock::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 
 /// Git ref prefix for persisted `ChangeIntent` records.
 pub const INTENTS_REF_PREFIX: &str = "refs/agh/intents/";
@@ -81,8 +81,7 @@ impl AdmissionEngine {
     /// Contingent operations (`contingent_ops`) do not reserve write ownership during
     /// initial admission. On `Serialize` or `Reject`, no ref is created or modified.
     pub fn admit(&self, mut intent: ChangeIntent) -> Result<AdmissionOutcome> {
-        let mut lock = RwLock::new(self.open_lock_file()?);
-        let _guard = lock.write()?;
+        let _guard = self.lock_exclusive()?;
 
         let all_intents = self.load_all_intents_unlocked()?;
         let now = now_unix_secs();
@@ -124,8 +123,7 @@ impl AdmissionEngine {
 
     /// Perform a read-only admission check without persisting the intent.
     pub fn evaluate(&self, intent: &ChangeIntent) -> Result<AdmissionOutcome> {
-        let lock = RwLock::new(self.open_lock_file()?);
-        let _guard = lock.read()?;
+        let _guard = self.lock_shared()?;
 
         let all_intents = self.load_all_intents_unlocked()?;
         let now = now_unix_secs();
@@ -150,8 +148,7 @@ impl AdmissionEngine {
     ) -> Result<AdmissionOutcome> {
         validate_intent_id(intent_id)?;
 
-        let mut lock = RwLock::new(self.open_lock_file()?);
-        let _guard = lock.write()?;
+        let _guard = self.lock_exclusive()?;
 
         let all_intents = self.load_all_intents_unlocked()?;
         let prior = all_intents
@@ -201,8 +198,7 @@ impl AdmissionEngine {
     pub fn propagate_staleness(&self, producer_id: &str) -> Result<Vec<String>> {
         validate_intent_id(producer_id)?;
 
-        let mut lock = RwLock::new(self.open_lock_file()?);
-        let _guard = lock.write()?;
+        let _guard = self.lock_exclusive()?;
 
         let all_intents = self.load_all_intents_unlocked()?;
         let mut by_id: BTreeMap<String, ChangeIntent> = all_intents
@@ -277,8 +273,7 @@ impl AdmissionEngine {
     pub fn get_intent(&self, intent_id: &str) -> Result<Option<ChangeIntent>> {
         validate_intent_id(intent_id)?;
 
-        let lock = RwLock::new(self.open_lock_file()?);
-        let _guard = lock.read()?;
+        let _guard = self.lock_shared()?;
 
         let ref_name = intent_ref_name(intent_id);
         let Some(oid) = self.repo.rev_parse_opt(&ref_name) else {
@@ -290,8 +285,7 @@ impl AdmissionEngine {
 
     /// List all persisted intents sorted by ID.
     pub fn list_intents(&self) -> Result<Vec<ChangeIntent>> {
-        let lock = RwLock::new(self.open_lock_file()?);
-        let _guard = lock.read()?;
+        let _guard = self.lock_shared()?;
         self.load_all_intents_unlocked()
     }
 
@@ -309,8 +303,7 @@ impl AdmissionEngine {
     pub fn release_intent(&self, intent_id: &str) -> Result<bool> {
         validate_intent_id(intent_id)?;
 
-        let mut lock = RwLock::new(self.open_lock_file()?);
-        let _guard = lock.write()?;
+        let _guard = self.lock_exclusive()?;
 
         let ref_name = intent_ref_name(intent_id);
         let Some(old_oid) = self.repo.rev_parse_opt(&ref_name) else {
@@ -320,17 +313,18 @@ impl AdmissionEngine {
         Ok(true)
     }
 
-    fn open_lock_file(&self) -> Result<File> {
+    fn lock_exclusive(&self) -> Result<FileLock> {
         let agh_dir = self.repo.agh_dir();
         fs::create_dir_all(&agh_dir)?;
-        let lock_path = agh_dir.join(LOCK_FILE_NAME);
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(lock_path)?;
-        Ok(file)
+        Ok(FileLock::lock_exclusive(agh_dir.join(LOCK_FILE_NAME))?)
+    }
+
+    fn lock_shared(&self) -> Result<SharedFileLock> {
+        let agh_dir = self.repo.agh_dir();
+        fs::create_dir_all(&agh_dir)?;
+        Ok(SharedFileLock::lock_shared_or_create(
+            agh_dir.join(LOCK_FILE_NAME),
+        )?)
     }
 
     fn load_all_intents_unlocked(&self) -> Result<Vec<ChangeIntent>> {
