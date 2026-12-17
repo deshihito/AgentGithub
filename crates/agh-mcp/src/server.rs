@@ -8,7 +8,7 @@ use agh_core::{AghError, GitRepo};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::str::FromStr;
 
 /// MCP protocol version advertised during `initialize`.
@@ -19,6 +19,8 @@ pub const SERVER_NAME: &str = "agh-mcp";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Hard upper bound on total schema tokens across all exposed tools.
 pub const MAX_SCHEMA_TOKENS: usize = 1500;
+/// Maximum accepted byte length for a single newline-delimited JSON-RPC stdio frame (4 MiB).
+pub const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 const JSONRPC_VERSION: &str = "2.0";
 const ERR_PARSE: i32 = -32700;
@@ -164,12 +166,17 @@ impl JsonRpcResponse {
 pub struct McpServer {
     repo: GitRepo,
     phase: AgentPhase,
+    initialized: bool,
 }
 
 impl McpServer {
     /// Create a new MCP server bound to `repo` and scoped to `phase`.
     pub fn new(repo: GitRepo, phase: AgentPhase) -> Self {
-        Self { repo, phase }
+        Self {
+            repo,
+            phase,
+            initialized: false,
+        }
     }
 
     pub fn repo(&self) -> &GitRepo {
@@ -242,12 +249,61 @@ impl McpServer {
     /// Run a synchronous newline-delimited JSON-RPC 2.0 stdio loop until EOF.
     pub fn serve_stdio<R: BufRead, W: Write>(
         &mut self,
-        reader: R,
+        mut reader: R,
         mut writer: W,
     ) -> std::io::Result<()> {
-        for line_res in reader.lines() {
-            let line = line_res?;
-            if let Some(out) = self.handle_line(&line) {
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let read = reader
+                .by_ref()
+                .take(MAX_STDIO_LINE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut buf)?;
+            if read == 0 {
+                break;
+            }
+            if buf.len() > MAX_STDIO_LINE_BYTES {
+                if !buf.ends_with(b"\n") {
+                    loop {
+                        let available = reader.fill_buf()?;
+                        if available.is_empty() {
+                            break;
+                        }
+                        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                            reader.consume(pos + 1);
+                            break;
+                        }
+                        let len = available.len();
+                        reader.consume(len);
+                    }
+                }
+                let resp = JsonRpcResponse::err(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    "request line exceeds maximum size",
+                );
+                if let Ok(out) = serde_json::to_string(&resp) {
+                    writeln!(writer, "{out}")?;
+                    writer.flush()?;
+                }
+                continue;
+            }
+            let line = match std::str::from_utf8(&buf) {
+                Ok(s) => s,
+                Err(_) => {
+                    let resp = JsonRpcResponse::err(
+                        Value::Null,
+                        ERR_PARSE,
+                        "invalid UTF-8 in request line",
+                    );
+                    if let Ok(out) = serde_json::to_string(&resp) {
+                        writeln!(writer, "{out}")?;
+                        writer.flush()?;
+                    }
+                    continue;
+                }
+            };
+            if let Some(out) = self.handle_line(line) {
                 writeln!(writer, "{out}")?;
                 writer.flush()?;
             }
@@ -265,11 +321,27 @@ impl McpServer {
             })
             .and_then(Value::as_str)
         {
-            match AgentPhase::from_str(phase_str) {
-                Ok(phase) => self.phase = phase,
+            let requested_phase = match AgentPhase::from_str(phase_str) {
+                Ok(phase) => phase,
                 Err(err) => return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, err.to_string()),
+            };
+            if requested_phase != self.phase {
+                if !self.initialized && self.phase == AgentPhase::All {
+                    self.phase = requested_phase;
+                } else {
+                    return JsonRpcResponse::err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!(
+                            "cannot change server phase from '{}' to '{}'",
+                            self.phase.as_str(),
+                            requested_phase.as_str()
+                        ),
+                    );
+                }
             }
         }
+        self.initialized = true;
 
         JsonRpcResponse::ok(
             id,
@@ -289,7 +361,20 @@ impl McpServer {
     fn handle_tools_list(&self, id: Value, params: Option<&Value>) -> JsonRpcResponse {
         let phase = match params.and_then(|p| p.get("phase")).and_then(Value::as_str) {
             Some(s) => match AgentPhase::from_str(s) {
-                Ok(p) => p,
+                Ok(p) => {
+                    if self.phase != AgentPhase::All && p != self.phase {
+                        return JsonRpcResponse::err(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            format!(
+                                "cannot list tools for phase '{}' while server is pinned to '{}'",
+                                p.as_str(),
+                                self.phase.as_str()
+                            ),
+                        );
+                    }
+                    p
+                }
                 Err(err) => return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, err.to_string()),
             },
             None => self.phase,
@@ -371,7 +456,7 @@ impl McpServer {
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
-            .map(|v| v as usize);
+            .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
 
         let mut issues = self.load_all_issues()?;
         issues.retain(|issue| {
@@ -501,11 +586,18 @@ impl McpServer {
     fn tool_workspace_claim(&self, args: &Value) -> Result<Value, AghError> {
         let owner = require_str(args, "owner")?.to_string();
         let task = require_str(args, "task")?.to_string();
-        let paths = require_string_vec(args, "paths")?;
-        if paths.is_empty() {
+        let raw_paths = require_string_vec(args, "paths")?;
+        if raw_paths.is_empty() {
             return Err(AghError::InvalidArgument(
                 "paths must contain at least one entry".to_string(),
             ));
+        }
+        let mut paths = Vec::with_capacity(raw_paths.len());
+        for raw_path in &raw_paths {
+            let norm = normalize_scope_path(raw_path)?;
+            if !paths.contains(&norm) {
+                paths.push(norm);
+            }
         }
 
         let mode = match opt_str(args, "mode").unwrap_or("write") {
@@ -533,15 +625,16 @@ impl McpServer {
                 continue;
             }
             for op in &intent.committed_ops {
-                if let ResourceRef::File { path } = &op.resource
-                    && paths.iter().any(|p| p == path)
-                {
-                    let mutating =
-                        !matches!(mode, AccessMode::Read) || !matches!(op.mode, AccessMode::Read);
-                    if mutating {
-                        conflicts.push(intent.id.clone());
-                    } else {
-                        read_overlap = true;
+                if let ResourceRef::File { path } = &op.resource {
+                    let existing_norm = normalize_scope_path(path).unwrap_or_else(|_| path.clone());
+                    if paths.iter().any(|p| p == &existing_norm) {
+                        let mutating = !matches!(mode, AccessMode::Read)
+                            || !matches!(op.mode, AccessMode::Read);
+                        if mutating {
+                            conflicts.push(intent.id.clone());
+                        } else {
+                            read_overlap = true;
+                        }
                     }
                 }
             }
@@ -557,7 +650,9 @@ impl McpServer {
             AdmissionDecision::Independent
         };
 
-        let fencing_token = max_token + 1;
+        let fencing_token = max_token
+            .checked_add(1)
+            .ok_or_else(|| AghError::Storage("sequence overflow".to_string()))?;
         let intent_id = format!("intent-{fencing_token}");
         let base_commit = self
             .repo
@@ -600,6 +695,24 @@ impl McpServer {
         let title = require_str(args, "title")?.to_string();
         let head_branch = require_str(args, "head")?.to_string();
         let base_branch = opt_str(args, "base").unwrap_or("main").to_string();
+        validate_git_ref_arg(&head_branch, "head")?;
+        validate_git_ref_arg(&base_branch, "base")?;
+
+        let explicit_number = match args.get("number") {
+            Some(v) if !v.is_null() => {
+                let n = v.as_u64().ok_or_else(|| {
+                    AghError::InvalidArgument("PR number must be a positive integer".to_string())
+                })?;
+                if n == 0 || n == u64::MAX {
+                    return Err(AghError::InvalidArgument(format!(
+                        "PR number out of allowed range: {n}"
+                    )));
+                }
+                Some(n)
+            }
+            _ => None,
+        };
+
         let body = opt_str(args, "body").unwrap_or("").to_string();
         let author = opt_str(args, "author").unwrap_or("agent").to_string();
         let linked_issue = args.get("issue").and_then(Value::as_u64);
@@ -608,7 +721,7 @@ impl McpServer {
         let base_oid = self.repo.rev_parse_opt(&base_branch);
         let head_oid = self.repo.rev_parse_opt(&head_branch);
 
-        if let Some(number) = args.get("number").and_then(Value::as_u64)
+        if let Some(number) = explicit_number
             && let Ok((mut pr, old_oid)) = self.load_pr_with_oid(number)
         {
             pr.title = title;
@@ -627,7 +740,7 @@ impl McpServer {
             return Ok(serde_json::to_value(pr)?);
         }
 
-        let number = match args.get("number").and_then(Value::as_u64) {
+        let number = match explicit_number {
             Some(n) => n,
             None => self.next_ref_number(PRS_REF_PREFIX)?,
         };
@@ -666,6 +779,8 @@ impl McpServer {
         let diff_stat = if include_diff {
             let base = pr.base_oid.as_deref().unwrap_or(pr.base_branch.as_str());
             let head = pr.head_oid.as_deref().unwrap_or(pr.head_branch.as_str());
+            validate_git_ref_arg(base, "base")?;
+            validate_git_ref_arg(head, "head")?;
             let range = format!("{base}..{head}");
             self.repo
                 .run(&["diff", "--stat", &range])
@@ -791,7 +906,9 @@ impl McpServer {
             .filter_map(|suffix| suffix.parse::<u64>().ok())
             .max()
             .unwrap_or(0);
-        Ok(max_num + 1)
+        max_num
+            .checked_add(1)
+            .ok_or_else(|| AghError::Storage("sequence overflow".to_string()))
     }
 
     fn load_issue(&self, number: u64) -> Result<Issue, AghError> {
@@ -1065,4 +1182,57 @@ fn require_string_vec(args: &Value, key: &str) -> Result<Vec<String>, AghError> 
         out.push(s.to_string());
     }
     Ok(out)
+}
+
+fn validate_git_ref_arg(value: &str, field: &str) -> Result<(), AghError> {
+    if value.trim().is_empty() {
+        return Err(AghError::InvalidArgument(format!(
+            "{field} branch name must not be empty"
+        )));
+    }
+    if value.starts_with('-') {
+        return Err(AghError::InvalidArgument(format!(
+            "{field} branch name must not start with '-': {value}"
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(AghError::InvalidArgument(format!(
+            "{field} branch name must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_scope_path(raw: &str) -> Result<String, AghError> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(AghError::InvalidArgument(
+            "path must not be empty or contain NUL bytes".to_string(),
+        ));
+    }
+    let replaced = raw.replace('\\', "/");
+    if replaced.starts_with('/') {
+        return Err(AghError::InvalidArgument(format!(
+            "path must be repository-relative (no leading '/'): {raw}"
+        )));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in replaced.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(AghError::InvalidArgument(format!(
+                        "path must not escape workspace root: {raw}"
+                    )));
+                }
+            }
+            seg => parts.push(seg),
+        }
+    }
+    if parts.is_empty() {
+        return Err(AghError::InvalidArgument(format!(
+            "path resolves to empty path: {raw}"
+        )));
+    }
+    Ok(parts.join("/"))
 }

@@ -169,9 +169,31 @@ pub fn run_init_with_args(repo: &GitRepo, args: &InitArgs) -> Result<String> {
     fs::create_dir_all(&agh_dir)?;
 
     let default_branch = match &args.default_branch {
-        Some(b) if !b.trim().is_empty() => b.trim().to_string(),
-        _ => detect_default_branch(repo),
+        Some(b) => {
+            if b.chars()
+                .any(|c| c == '\n' || c == '\r' || c == '\0' || c.is_control())
+            {
+                return Err(AghError::InvalidArgument(
+                    "default_branch must not contain control characters".to_string(),
+                ));
+            }
+            let trimmed = b.trim();
+            if trimmed.is_empty() {
+                detect_default_branch(repo)
+            } else {
+                trimmed.to_string()
+            }
+        }
+        None => detect_default_branch(repo),
     };
+    if default_branch
+        .chars()
+        .any(|c| c == '\n' || c == '\r' || c == '\0' || c.is_control())
+    {
+        return Err(AghError::InvalidArgument(
+            "default_branch must not contain control characters".to_string(),
+        ));
+    }
 
     let config_path = agh_dir.join(CONFIG_FILE_NAME);
     let wrote_config = if !config_path.exists() || args.force {
@@ -423,7 +445,14 @@ fn run_issue_comment(repo: &GitRepo, args: &IssueCommentArgs) -> Result<String> 
     }
 
     let mut issue = read_issue(repo, args.number)?;
-    let next_id = issue.comments.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+    let next_id = issue
+        .comments
+        .iter()
+        .map(|c| c.id)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| AghError::Storage("comment sequence overflow".to_string()))?;
     let now = now_unix_secs();
 
     issue.comments.push(Comment {
@@ -547,7 +576,9 @@ fn next_issue_number(repo: &GitRepo) -> Result<u64> {
         })
         .max()
         .unwrap_or(0);
-    Ok(max_num + 1)
+    max_num
+        .checked_add(1)
+        .ok_or_else(|| AghError::Storage("issue sequence overflow".to_string()))
 }
 
 fn parse_json_fields(raw: &str) -> Result<Vec<String>> {
@@ -606,5 +637,9 @@ fn detect_author(repo: &GitRepo) -> String {
 }
 
 fn escape_toml_string(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
 }
