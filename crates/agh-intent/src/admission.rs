@@ -106,7 +106,9 @@ impl AdmissionEngine {
             intent.version = 1;
         }
         if intent.fencing_token <= max_token {
-            intent.fencing_token = max_token + 1;
+            intent.fencing_token = max_token
+                .checked_add(1)
+                .ok_or_else(|| AghError::Storage("sequence overflow".into()))?;
         }
 
         let active_peers: Vec<&ChangeIntent> = all_intents
@@ -164,8 +166,13 @@ impl AdmissionEngine {
         promote_matching_contingent_op(&mut candidate, requested_resource)?;
 
         let max_token = max_fencing_token(&all_intents).max(candidate.fencing_token);
-        candidate.version = candidate.version.saturating_add(1);
-        candidate.fencing_token = max_token.saturating_add(1);
+        candidate.version = candidate
+            .version
+            .checked_add(1)
+            .ok_or_else(|| AghError::Storage("sequence overflow".into()))?;
+        candidate.fencing_token = max_token
+            .checked_add(1)
+            .ok_or_else(|| AghError::Storage("sequence overflow".into()))?;
 
         let now = now_unix_secs();
         let active_peers: Vec<&ChangeIntent> = all_intents

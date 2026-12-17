@@ -1,7 +1,7 @@
 //! GCC-style 3-tier reasoning context & atomic `agh rewind` — implemented in Phase 4-1 (#18).
 
 use crate::error::{AghError, Result};
-use crate::git_exec::GitRepo;
+use crate::git_exec::{GitRepo, validate_git_ref_arg};
 use crate::types::{ContextCheckpoint, now_unix_secs};
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +77,7 @@ impl ContextStore {
         pr_snapshot: Option<u64>,
     ) -> Result<String> {
         let branch_trimmed = branch.trim();
+        validate_git_ref_arg(branch_trimmed)?;
         let ref_name = Self::ref_name(branch_trimmed)?;
 
         let commit_oid = self
@@ -196,6 +197,7 @@ impl ContextStore {
     /// back to `checkpoint_id`, returning the restored checkpoint and its PR snapshot ID.
     pub fn rewind(&self, branch: &str, checkpoint_id: &str) -> Result<RewindOutcome> {
         let branch_trimmed = branch.trim();
+        validate_git_ref_arg(branch_trimmed)?;
         let target_id = checkpoint_id.trim();
         if target_id.is_empty() {
             return Err(AghError::InvalidArgument(

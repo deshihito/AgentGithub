@@ -3,6 +3,7 @@
 //! Spawns, lists, and safely cleans up agent worktrees under
 //! `<git-common-dir>/agh/worktrees/<sanitized_branch>`.
 
+use agh_core::git_exec::validate_git_ref_arg;
 use agh_core::{AghError, GitRepo, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -52,6 +53,9 @@ impl WorktreeManager {
     /// - If the branch already exists and is already checked out at the managed
     ///   worktree path, returns the existing `WorktreeInfo` idempotently.
     pub fn spawn_worktree(&self, branch: &str, base_ref: &str) -> Result<WorktreeInfo> {
+        validate_git_ref_arg(branch)?;
+        validate_git_ref_arg(base_ref)?;
+
         let wt_path = self.worktree_path(branch)?;
         let root = self.worktrees_root();
         std::fs::create_dir_all(&root)?;
@@ -157,6 +161,8 @@ impl WorktreeManager {
     /// Returns `Ok(true)` if a managed worktree existed and was removed, or
     /// `Ok(false)` if no worktree existed for `branch`.
     pub fn cleanup_worktree(&self, branch: &str, delete_branch: bool) -> Result<bool> {
+        validate_git_ref_arg(branch)?;
+
         let mut removed = false;
 
         let active_path = self
@@ -189,7 +195,7 @@ impl WorktreeManager {
         if delete_branch {
             let branch_ref = format!("refs/heads/{branch}");
             if self.repo.rev_parse_opt(&branch_ref).is_some() {
-                self.repo.run(&["branch", "-D", branch])?;
+                self.repo.run(&["branch", "-D", "--", branch])?;
             }
         }
 
