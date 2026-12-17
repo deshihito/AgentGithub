@@ -1400,10 +1400,13 @@ fn find_decl_body_start(bytes: &[u8], start: usize) -> usize {
 
 fn match_keyword_at(s: &str, idx: usize, kw: &str) -> Option<usize> {
     let bytes = s.as_bytes();
+    if idx > bytes.len() {
+        return None;
+    }
     if idx > 0 && is_ident_continue(bytes[idx - 1]) {
         return None;
     }
-    if !s[idx..].starts_with(kw) {
+    if !bytes[idx..].starts_with(kw.as_bytes()) {
         return None;
     }
     let end = idx + kw.len();

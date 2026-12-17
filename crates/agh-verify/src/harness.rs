@@ -263,6 +263,8 @@ pub fn read_suite(repo: &GitRepo, role: ActorRole) -> Result<SuiteBundle> {
 /// 3. Overlays the immutable files from `refs/agh/verify/suite`.
 /// 4. Runs all configured verification commands and returns a redacted [`GateReport`].
 pub fn run_cleanroom_gate(repo: &GitRepo, base_ref: &str, head_ref: &str) -> Result<GateReport> {
+    validate_git_ref_arg(base_ref, "base_ref")?;
+    validate_git_ref_arg(head_ref, "head_ref")?;
     let (suite_commit_oid, (config, overlays)) = load_suite_internal(repo)?;
     let merged_tree_oid = compute_merged_tree(repo, base_ref, head_ref)?;
 
@@ -360,7 +362,18 @@ fn run_git_with_index(repo: &GitRepo, index_path: &Path, args: &[&str]) -> Resul
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+fn validate_git_ref_arg(arg: &str, label: &str) -> Result<()> {
+    if arg.trim().is_empty() || arg.starts_with('-') || arg.chars().any(char::is_control) {
+        return Err(AghError::InvalidArgument(format!(
+            "invalid git {label}: {arg:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn compute_merged_tree(repo: &GitRepo, base_ref: &str, head_ref: &str) -> Result<String> {
+    validate_git_ref_arg(base_ref, "base_ref")?;
+    validate_git_ref_arg(head_ref, "head_ref")?;
     let output = Command::new("git")
         .current_dir(repo.root())
         .args(["merge-tree", "--write-tree", base_ref, head_ref])
@@ -394,6 +407,7 @@ fn compute_merged_tree(repo: &GitRepo, base_ref: &str, head_ref: &str) -> Result
 }
 
 fn materialize_tree_via_archive(repo: &GitRepo, tree_oid: &str, dest: &Path) -> Result<()> {
+    validate_git_ref_arg(tree_oid, "tree_oid")?;
     let archive_output = Command::new("git")
         .current_dir(repo.root())
         .args(["archive", "--format=tar", tree_oid])
@@ -433,11 +447,37 @@ fn materialize_tree_via_archive(repo: &GitRepo, tree_oid: &str, dest: &Path) -> 
 }
 
 fn apply_immutable_overlays(dest: &Path, overlays: &[(String, Vec<u8>)]) -> Result<()> {
+    let canonical_dest = fs::canonicalize(dest)?;
     for (rel_path, bytes) in overlays {
         let validated = validate_overlay_path(rel_path)?;
+
+        // Fail closed if any ancestor component or the target file itself is a symlink
+        // (prevents a malicious PR from planting a symlink to escape the clean-room).
+        let mut current = dest.to_path_buf();
+        for comp in Path::new(&validated).components() {
+            current.push(comp);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(AghError::VerificationFailed(
+                            "symlink escape detected in clean-room overlay path".to_string(),
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+
         let full_path = dest.join(&validated);
         if let Some(parent) = full_path.parent() {
             fs::create_dir_all(parent)?;
+            let canonical_parent = fs::canonicalize(parent)?;
+            if !canonical_parent.starts_with(&canonical_dest) {
+                return Err(AghError::VerificationFailed(
+                    "symlink escape detected in clean-room overlay path".to_string(),
+                ));
+            }
         }
         fs::write(&full_path, bytes)?;
         set_executable_if_shebang(&full_path, bytes)?;
@@ -461,20 +501,52 @@ fn set_executable_if_shebang(_path: &Path, _bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+const SAFE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+];
+
 fn run_cleanroom_command(
     cleanroom_dir: &Path,
     cmd: &VerifyCommand,
     timeout_secs: u64,
 ) -> Result<CommandResult> {
     let start = Instant::now();
-    let mut child = Command::new("sh")
+    let sandbox_env_dir = tempfile::tempdir()?;
+    let sandbox_home = sandbox_env_dir.path().join("home");
+    let sandbox_tmp = sandbox_env_dir.path().join("tmp");
+    fs::create_dir_all(&sandbox_home)?;
+    fs::create_dir_all(&sandbox_tmp)?;
+
+    let mut command = Command::new("sh");
+    command
         .arg("-c")
         .arg(&cmd.shell_cmd)
         .current_dir(cleanroom_dir)
+        .env_clear()
+        .env("HOME", &sandbox_home)
+        .env("TMPDIR", &sandbox_tmp)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+
+    for key in SAFE_ENV_ALLOWLIST {
+        if let Some(val) = std::env::var_os(key) {
+            command.env(key, val);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
+    let mut child = command.spawn()?;
 
     let timeout = if timeout_secs > 0 {
         Some(Duration::from_secs(timeout_secs))
@@ -496,6 +568,15 @@ fn run_cleanroom_command(
         if let Some(limit) = timeout
             && start.elapsed() >= limit
         {
+            #[cfg(unix)]
+            {
+                let _ = Command::new("kill")
+                    .args(["-9", &format!("-{}", child.id())])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             let _ = child.kill();
             let _ = child.wait();
             return Ok(CommandResult {
