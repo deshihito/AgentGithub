@@ -9,6 +9,7 @@ dependencies = [
  "agh-core",
  "agh-intent",
  "agh-mcp",
+ "agh-verify",
  "clap",
  "serde",
  "serde_json",
@@ -41,6 +42,7 @@ name = "agh-mcp"
 version = "0.1.1"
 dependencies = [
  "agh-core",
+ "agh-verify",
  "serde",
  "serde_json",
  "tempfile",
